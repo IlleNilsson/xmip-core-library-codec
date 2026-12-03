@@ -59,6 +59,21 @@ impl Sha256 {
     }
 }
 
+/// What is written is taken in, as [`Sha256::update`] takes it: a body read
+/// a piece at a time — a Message a send signs the hash of, read once to
+/// hash it and again to send it — is digested as it is written on, never
+/// held (open problem 38, 2026-12-02).
+impl std::io::Write for Sha256 {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// HMAC-SHA256 of `message` under `key`.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; SHA256_LENGTH] {
@@ -206,6 +221,13 @@ mod tests {
         parts.update(&two[..20]);
         parts.update(&two[20..]);
         assert_eq!(parts.finish(), sha256(two));
+        let mut written = Sha256::new();
+        std::io::copy(&mut &two[..], &mut written).expect("written");
+        assert_eq!(
+            written.finish(),
+            sha256(two),
+            "written as a reader gives it"
+        );
     }
 
     /// RFC 4231 test cases 1, 2 and 6 (a key longer than the block), and

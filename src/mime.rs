@@ -126,18 +126,42 @@ pub fn boundary() -> String {
 /// `parts` as one multipart body under `boundary`.
 #[must_use]
 pub fn write(boundary: &str, parts: &[Part]) -> Vec<u8> {
+    let Some(last) = parts.last() else {
+        return format!("--{boundary}--\r\n").into_bytes();
+    };
+    let mut out = leading(boundary, parts);
+    out.extend_from_slice(&last.body);
+    out.extend_from_slice(&closing(boundary));
+    out
+}
+
+/// What [`write`] writes of `parts` before the last part's body: every part
+/// before it whole, and the last part's delimiter and headers, its own body
+/// left out — so a last part too large to hold, a Message, is written
+/// between this and [`closing`] as it is read, never gathered (open problem
+/// 38, 2026-12-02).
+#[must_use]
+pub fn leading(boundary: &str, parts: &[Part]) -> Vec<u8> {
     let mut out = Vec::new();
-    for part in parts {
+    for (at, part) in parts.iter().enumerate() {
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         for (name, value) in &part.headers {
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
         out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&part.body);
-        out.extend_from_slice(b"\r\n");
+        if at + 1 < parts.len() {
+            out.extend_from_slice(&part.body);
+            out.extend_from_slice(b"\r\n");
+        }
     }
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     out
+}
+
+/// What [`write`] writes after the last part's body: the line break its
+/// delimiter owns, and the closing delimiter.
+#[must_use]
+pub fn closing(boundary: &str) -> Vec<u8> {
+    format!("\r\n--{boundary}--\r\n").into_bytes()
 }
 
 /// The boundary a body declares by opening with `--boundary` on its first
@@ -299,6 +323,22 @@ fn headers(head: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_last_part_written_between_its_leading_and_its_closing_is_the_body_written_whole() {
+        // Open problem 38, 2026-12-02: a last part as large as a Message
+        // is written on as it is read, between what goes before and after.
+        let parts = [
+            Part::new(b"<envelope/>".to_vec()).header("Content-Type", "text/xml"),
+            Part::new(b"\x00UNA\r\n--b\xff".to_vec()).header("Content-Id", "<body>"),
+        ];
+        let whole = write("b1", &parts);
+        let apart = [leading("b1", &parts), parts[1].body.clone(), closing("b1")].concat();
+        assert_eq!(apart, whole);
+        let back = read(&whole, "b1").expect("read");
+        assert_eq!(back[1].body, parts[1].body);
+        assert_eq!(write("b1", &[]), b"--b1--\r\n");
+    }
 
     #[test]
     fn a_boundary_is_read_from_its_multipart_type_and_nothing_else() {
