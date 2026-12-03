@@ -1,7 +1,8 @@
 //! A document's pieces, as the [`Reader`] gives them, read into a tree:
 //! namespaces resolved as each element opens, text read and adjacent runs
 //! made one, and what [`Options`] or the estate refuses refused where it
-//! stands.
+//! stands. What a start tag's names may be is `namespaces`', which a
+//! document checked as it streams holds too (`xml::well_formed`).
 
 use std::borrow::Cow;
 
@@ -10,6 +11,7 @@ use super::{
     Value,
 };
 use crate::xml::event::{Event, Span, Tag, offset};
+use crate::xml::namespaces::{self, Named};
 use crate::xml::reader::Reader;
 use crate::xml::{attribute_value, entity, line_ends};
 
@@ -142,12 +144,7 @@ impl<'s> Builder<'s> {
                 };
                 self.attach(instruction, whole, false);
             }
-            Event::Doctype(_) => {
-                return Err(Refused::new(
-                    "the XML holds a document type declaration (DTD), which Xmip never reads",
-                    whole.start,
-                ));
-            }
+            Event::Doctype(_) => return Err(Refused::doctype(whole.start)),
             Event::Start(tag) => self.start(tag, whole)?,
             Event::End(_) => self.end(whole),
         }
@@ -222,30 +219,22 @@ impl<'s> Builder<'s> {
         }
     }
 
-    /// The namespace `prefix` is bound to; the empty prefix is the default
-    /// namespace's, which only an element's name is in.
-    fn resolve(&self, prefix: &str) -> Option<Namespace> {
-        if prefix == "xml" {
-            return Some(Namespace::Xml);
-        }
+    /// The namespace `prefix` names at `at` (`namespaces::resolved`); the
+    /// empty prefix is the default namespace's, which only an element's
+    /// name is in.
+    fn resolve(&self, prefix: &str, at: usize) -> Result<Namespace, Refused> {
         let bound = self
             .scope
             .iter()
             .rev()
-            .find(|(declared, _)| &self.source[declared.range()] == prefix);
-        match bound {
-            Some((_, namespace)) => Some(*namespace),
-            None if prefix.is_empty() => Some(Namespace::None),
-            None => None,
-        }
+            .find(|(declared, _)| &self.source[declared.range()] == prefix)
+            .map(|(_, namespace)| *namespace);
+        namespaces::resolved(prefix, bound, (Namespace::Xml, Namespace::None), at)
     }
 
     fn start(&mut self, tag: Tag<'s>, whole: Span) -> Result<(), Refused> {
         if self.open.len() > self.options.depth {
-            return Err(Refused::new(
-                format!("the XML nests deeper than {} elements", self.options.depth),
-                whole.start,
-            ));
+            return Err(Refused::too_deep(self.options.depth, whole.start));
         }
         let scope = self.scope.len();
         let declared = self.parts.declarations.len();
@@ -253,23 +242,21 @@ impl<'s> Builder<'s> {
         for written in tag.attributes() {
             let written = written?;
             let value = self.span(written.value);
-            match written.name.strip_prefix("xmlns") {
+            match namespaces::declared(written.name) {
                 Some("") => self.declare(Span::new(0, 0), written.value, value)?,
-                Some(prefix) if prefix.starts_with(':') => {
-                    let prefix = self.span(&prefix[1..]);
+                Some(prefix) => {
+                    let prefix = self.span(prefix);
                     self.declare(prefix, written.value, value)?;
                 }
-                _ => {
+                None => {
                     let name = self.span(written.name);
                     self.pending.push((name, value));
                 }
             }
         }
         let name = tag.name();
-        let (prefix, local) = name
-            .split_once(':')
-            .map_or(("", 0), |(p, _)| (p, p.len() + 1));
-        let namespace = self.resolve(prefix).ok_or_else(|| unbound(prefix, whole))?;
+        let (prefix, local) = namespaces::prefixed(name);
+        let namespace = self.resolve(prefix, whole.start)?;
         let index = self.parts.nodes.len();
         let attributes = self.attributes(index, whole)?;
         let element = self.parts.elements.len();
@@ -298,15 +285,7 @@ impl<'s> Builder<'s> {
 
     fn declare(&mut self, prefix: Span, written: &str, value: Span) -> Result<(), Refused> {
         let uri = attribute_value(written).map_err(|why| Refused::new(why.message, value.start))?;
-        if uri.is_empty() && !prefix.is_empty() {
-            return Err(Refused::new(
-                format!(
-                    "the prefix '{}' is declared with no namespace",
-                    &self.source[prefix.range()]
-                ),
-                value.start,
-            ));
-        }
+        namespaces::declaration(&self.source[prefix.range()], &uri, value.start)?;
         let unbinds = uri.is_empty();
         let uri = self.value(uri, Some(value));
         self.parts.declarations.push(Declaration { prefix, uri });
@@ -326,28 +305,24 @@ impl<'s> Builder<'s> {
         for index in 0..self.pending.len() {
             let (name, written) = self.pending[index];
             let text = &self.source[name.range()];
-            let (prefix, local) = text
-                .split_once(':')
-                .map_or(("", 0), |(p, _)| (p, p.len() + 1));
+            let (prefix, local) = namespaces::prefixed(text);
             let namespace = if prefix.is_empty() {
                 Namespace::None
             } else {
-                self.resolve(prefix).ok_or_else(|| unbound(prefix, whole))?
+                self.resolve(prefix, whole.start)?
             };
             // The same name twice, or two prefixes for one namespace.
-            let twice = self.parts.attributes[first..].iter().any(|other| {
-                let named = &self.source[other.name.range()];
-                named == text
-                    || (namespace != Namespace::None
-                        && named[other.local..] == text[local..]
-                        && self.same(other.namespace, namespace))
+            let before = self.parts.attributes[first..].iter().map(|other| Named {
+                name: &self.source[other.name.range()],
+                local: other.local,
+                namespace: self.uri(other.namespace),
             });
-            if twice {
-                return Err(Refused::new(
-                    format!("the attribute '{text}' is given twice"),
-                    whole.start,
-                ));
-            }
+            let this = Named {
+                name: text,
+                local,
+                namespace: self.uri(namespace),
+            };
+            namespaces::given_once(before, this, whole.start)?;
             let read = attribute_value(&self.source[written.range()])
                 .map_err(|why| Refused::new(why.message, written.start))?;
             let value = self.value(read, Some(written));
@@ -364,17 +339,16 @@ impl<'s> Builder<'s> {
         Ok((first, self.parts.attributes.len()))
     }
 
-    /// Whether two namespaces are one, by what they name.
-    fn same(&self, one: Namespace, other: Namespace) -> bool {
-        let named = |namespace: Namespace| match namespace {
+    /// What `namespace` names, `None` for no namespace.
+    fn uri(&self, namespace: Namespace) -> Option<&str> {
+        match namespace {
             Namespace::None => None,
             Namespace::Xml => Some(super::XML_NAMESPACE),
             Namespace::Declared(index) => Some(match self.parts.declarations[index].uri {
                 Value::Written(span) => &self.source[span.range()],
                 Value::Read(read) => self.parts.read[read].as_str(),
             }),
-        };
-        named(one) == named(other)
+        }
     }
 
     fn end(&mut self, whole: Span) {
@@ -390,11 +364,4 @@ impl<'s> Builder<'s> {
         }
         self.scope.truncate(open.scope);
     }
-}
-
-fn unbound(prefix: &str, whole: Span) -> Refused {
-    Refused::new(
-        format!("the prefix '{prefix}' is bound to no namespace"),
-        whole.start,
-    )
 }

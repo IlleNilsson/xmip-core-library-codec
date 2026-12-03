@@ -137,6 +137,13 @@ impl<'a> Tag<'a> {
         self.at
     }
 
+    /// Where `part`, a slice of the tag — an attribute's name or value as
+    /// [`Tag::attributes`] gives it — lies in the text read.
+    #[must_use]
+    pub fn at_of(&self, part: &str) -> usize {
+        self.at + 1 + offset(self.content, part)
+    }
+
     /// Its attributes in the order written. A name given twice is not
     /// looked for here, which would cost every tag an allocation; the
     /// [`tree`](super::tree) refuses one.

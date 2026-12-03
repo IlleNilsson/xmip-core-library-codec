@@ -14,7 +14,9 @@
 //! the estate's one XML reader — in memory, streamed, as a tree and as a
 //! protocol's flat scan — and escapes its character data; [`percent`] writes and reads
 //! RFC 3986's percent-encoding; [`mime`] reads a header's
-//! media type and parameters and writes and reads a multipart body.
+//! media type and parameters and writes and reads a multipart body;
+//! [`place`] is where a byte of text is, by line and column, whether the
+//! text is held or read again a piece at a time.
 //!
 //! Bytes: [`cursor`] reads a binary message's fields in order and
 //! [`writer`] writes them; [`field`] is a compact record's counted bytes
@@ -58,6 +60,7 @@ pub mod hex;
 pub mod mime;
 pub mod pem;
 pub mod percent;
+pub mod place;
 pub mod random;
 pub mod sha1;
 pub mod toml;

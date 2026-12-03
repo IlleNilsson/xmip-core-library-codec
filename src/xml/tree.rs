@@ -48,6 +48,20 @@ impl Refused {
             at,
         }
     }
+
+    /// A document type declaration at `at`: never read, so no entity of
+    /// anyone else's is expanded or fetched.
+    pub(crate) fn doctype(at: usize) -> Self {
+        Self::new(
+            "the XML holds a document type declaration (DTD), which Xmip never reads",
+            at,
+        )
+    }
+
+    /// An element opened at `at` with `most` elements open around it.
+    pub(crate) fn too_deep(most: usize, at: usize) -> Self {
+        Self::new(format!("the XML nests deeper than {most} elements"), at)
+    }
 }
 
 impl std::fmt::Display for Refused {

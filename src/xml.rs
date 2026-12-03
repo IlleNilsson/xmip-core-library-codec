@@ -8,7 +8,9 @@
 //! declare; [`reader`] reads text in memory a piece at a time, or a start
 //! tag at a time, and holds a document to its order, [`streamed`] does the same over
 //! bytes as they arrive, [`tree`] reads a document into a tree with its
-//! namespaces resolved and where each node lies, and the flat scan
+//! namespaces resolved and where each node lies, [`well_formed()`] holds
+//! bytes as they arrive to what the tree refuses, never holding them whole,
+//! and the flat scan
 //! ([`elements`], [`content`], [`text`], [`texts`], [`attribute`]) answers
 //! a protocol's one question of its flat document: an element by its local
 //! name, whatever its prefix. A Shape walking a Stream, a contract holding
@@ -26,10 +28,12 @@
 mod decoded;
 pub mod event;
 mod malformed;
+mod namespaces;
 pub mod reader;
 mod scan;
 pub mod streamed;
 pub mod tree;
+mod well_formed;
 
 use std::borrow::Cow;
 
@@ -39,6 +43,7 @@ pub use decoded::decoded;
 pub use event::{Event, Malformed, Piece, Span, Tag};
 pub use reader::Reader;
 pub use scan::{Element, Elements, attribute, content, elements, text, texts};
+pub use well_formed::well_formed;
 
 /// `text` as element content: `&`, `<` and `>` escaped, and `"` too, so
 /// the same text is safe inside a quoted attribute.
@@ -165,31 +170,9 @@ pub fn attribute_value(written: &str) -> Result<Cow<'_, str>> {
     Ok(Cow::Owned(out))
 }
 
-/// Where byte `at` of `text` is as a person counts: its line and its column
-/// in characters, both from 1 — what a finding names a place by.
-#[must_use]
-pub fn line_and_column(text: &str, at: usize) -> (usize, usize) {
-    let mut before = at.min(text.len());
-    while !text.is_char_boundary(before) {
-        before -= 1;
-    }
-    let before = &text[..before];
-    let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    let start = before.rfind('\n').map_or(0, |newline| newline + 1);
-    (line, before[start..].chars().count() + 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_byte_is_placed_by_line_and_column() {
-        assert_eq!(line_and_column("<a>\n  <b>", 6), (2, 3));
-        assert_eq!(line_and_column("<a>", 0), (1, 1));
-        assert_eq!(line_and_column("é<", 2), (1, 2));
-        assert_eq!(line_and_column("ab", 99), (1, 3));
-    }
 
     #[test]
     fn escaped_text_reads_back_whole() {
