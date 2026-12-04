@@ -3,7 +3,7 @@ name = "xmip-core-library-codec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-library-codec"
+repository = "https://github.com/xmip-io/xmip-core-library-codec"
 description = "Encoding primitives for Xmip: how a format's bytes and characters are written."
 
 [lib]
