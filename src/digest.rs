@@ -13,12 +13,21 @@
 //! here for the one protocol that still names them, Kerberos's
 //! `aes256-cts-hmac-sha1-96` (RFC 3962), built on it by RFC 2104's
 //! construction ([`hmac_by`]), which `NTLMv2`'s HMAC-MD5 takes too.
+//!
+//! SHA-512, its HMAC and PBKDF2 are here for SCRAM-SHA-512, which Kafka
+//! brokers offer beside SCRAM-SHA-256 (`xmip-core-authenticate-scram`),
+//! from the same backend (2026-12-03). [`Sha`] picks one of the three where
+//! a protocol names the hash at run time, as a SCRAM mechanism's name and a
+//! credential store's verifier do (2026-12-04).
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Digest;
 
 /// A SHA-256 digest, and an HMAC-SHA256 tag, is thirty-two bytes.
 pub const SHA256_LENGTH: usize = 32;
+
+/// A SHA-512 digest, and an HMAC-SHA512 tag, is sixty-four bytes.
+pub const SHA512_LENGTH: usize = 64;
 
 /// The block HMAC pads its key to for SHA-1 and SHA-256 alike.
 const BLOCK: usize = 64;
@@ -175,6 +184,126 @@ pub fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut
     pbkdf2(|data| hmac_sha1(password, data), salt, iterations, out);
 }
 
+/// The SHA-512 digest of `message`.
+#[must_use]
+pub fn sha512(message: &[u8]) -> [u8; SHA512_LENGTH] {
+    sha2::Sha512::digest(message).into()
+}
+
+/// HMAC-SHA512 of `message` under `key`.
+///
+/// # Panics
+///
+/// Never: HMAC takes a key of any length (RFC 2104 section 3).
+#[must_use]
+pub fn hmac_sha512(key: &[u8], message: &[u8]) -> [u8; SHA512_LENGTH] {
+    keyed_sha512(key)
+        .chain_update(message)
+        .finalize()
+        .into_bytes()
+        .into()
+}
+
+/// PBKDF2-HMAC-SHA512 of `password` with `salt`, `iterations` rounds,
+/// filling `out`. Zero iterations are taken as one.
+pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    let keyed = keyed_sha512(password);
+    pbkdf2(
+        |data| {
+            keyed
+                .clone()
+                .chain_update(data)
+                .finalize()
+                .into_bytes()
+                .into()
+        },
+        salt,
+        iterations,
+        out,
+    );
+}
+
+/// An HMAC-SHA512 keyed by `key`, over nothing yet.
+fn keyed_sha512(key: &[u8]) -> Hmac<sha2::Sha512> {
+    Hmac::new_from_slice(key).expect("HMAC takes a key of any length")
+}
+
+/// One of the SHA family, picked where a protocol names the hash at run
+/// time: a SCRAM mechanism's name, a stored verifier's. Each is the
+/// function above of its name, so the choice adds no computation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Sha {
+    /// SHA-1 ([`crate::sha1`]), for the protocols that still name it.
+    Sha1,
+    /// SHA-256.
+    Sha256,
+    /// SHA-512.
+    Sha512,
+}
+
+impl Sha {
+    /// Every one, the strongest last.
+    pub const ALL: [Self; 3] = [Self::Sha1, Self::Sha256, Self::Sha512];
+
+    /// Its name as FIPS 180-4 and the protocols that name it write it:
+    /// `SHA-256`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "SHA-1",
+            Self::Sha256 => "SHA-256",
+            Self::Sha512 => "SHA-512",
+        }
+    }
+
+    /// The one [`Sha::name`] writes as `name`, exactly.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|sha| sha.name() == name)
+    }
+
+    /// How many bytes a digest and an HMAC tag are.
+    #[must_use]
+    pub const fn length(self) -> usize {
+        match self {
+            Self::Sha1 => crate::sha1::DIGEST_LENGTH,
+            Self::Sha256 => SHA256_LENGTH,
+            Self::Sha512 => SHA512_LENGTH,
+        }
+    }
+
+    /// The digest of `message`.
+    #[must_use]
+    pub fn digest(self, message: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => crate::sha1::digest(message).to_vec(),
+            Self::Sha256 => sha256(message).to_vec(),
+            Self::Sha512 => sha512(message).to_vec(),
+        }
+    }
+
+    /// The HMAC of `message` under `key`.
+    #[must_use]
+    pub fn hmac(self, key: &[u8], message: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => hmac_sha1(key, message).to_vec(),
+            Self::Sha256 => hmac_sha256(key, message).to_vec(),
+            Self::Sha512 => hmac_sha512(key, message).to_vec(),
+        }
+    }
+
+    /// PBKDF2 under its HMAC of `password` with `salt`, `iterations`
+    /// rounds, filling `out`. Zero iterations are taken as one.
+    pub fn pbkdf2(self, password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+        let derive = match self {
+            Self::Sha1 => pbkdf2_hmac_sha1,
+            Self::Sha256 => pbkdf2_hmac_sha256,
+            Self::Sha512 => pbkdf2_hmac_sha512,
+        };
+        derive(password, salt, iterations, out);
+    }
+}
+
 /// RFC 8018 section 5.2 over the keyed `prf`: each block of `out` the
 /// exclusive or of `iterations` chained applications to the salt and the
 /// block's index.
@@ -313,5 +442,84 @@ mod tests {
         pbkdf2_hmac_sha256(b"p", b"s", 0, &mut zero);
         pbkdf2_hmac_sha256(b"p", b"s", 1, &mut one);
         assert_eq!(zero, one);
+    }
+
+    /// FIPS 180-4's "abc", RFC 4231's test cases 1, 2 and 6 for
+    /// HMAC-SHA512, and PBKDF2-HMAC-SHA512 of ("password", "salt") at one
+    /// and 4096 rounds, as .NET's `Rfc2898DeriveBytes.Pbkdf2` derives them.
+    #[test]
+    fn sha512_its_hmac_and_pbkdf2_give_the_published_values() {
+        assert_eq!(
+            hex::encode(&sha512(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        let long = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(
+            hex::encode(&hmac_sha512(&[0x0b; 20], b"Hi There")),
+            "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde\
+             daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+        );
+        assert_eq!(
+            hex::encode(&hmac_sha512(b"Jefe", b"what do ya want for nothing?")),
+            "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea250554\
+             9758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+        );
+        assert_eq!(
+            hex::encode(&hmac_sha512(&[0xaa; 131], long)),
+            "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f352\
+             6b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+        );
+        let mut derived = [0u8; SHA512_LENGTH];
+        pbkdf2_hmac_sha512(b"password", b"salt", 1, &mut derived);
+        assert_eq!(
+            hex::encode(&derived),
+            "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252\
+             c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce"
+        );
+        pbkdf2_hmac_sha512(b"password", b"salt", 4096, &mut derived);
+        assert_eq!(
+            hex::encode(&derived),
+            "d197b1b33db0143e018b12f3d1d1479e6cdebdcc97c5c0f87f6902e072f457b5\
+             143f30602641b3d55cd335988cb36b84376060ecd532e039b742a239434af2d5"
+        );
+    }
+
+    #[test]
+    fn each_sha_picked_is_the_function_of_its_name() {
+        let jefe = b"what do ya want for nothing?";
+        for sha in Sha::ALL {
+            assert_eq!(Sha::named(sha.name()), Some(sha));
+            assert_eq!(sha.digest(b"abc").len(), sha.length());
+            let mut derived = vec![0; sha.length()];
+            sha.pbkdf2(b"password", b"salt", 2, &mut derived);
+            let (digest, tag, mut expected) = match sha {
+                Sha::Sha1 => (
+                    crate::sha1::digest(b"abc").to_vec(),
+                    hmac_sha1(b"Jefe", jefe).to_vec(),
+                    vec![0; 20],
+                ),
+                Sha::Sha256 => (
+                    sha256(b"abc").to_vec(),
+                    hmac_sha256(b"Jefe", jefe).to_vec(),
+                    vec![0; 32],
+                ),
+                Sha::Sha512 => (
+                    sha512(b"abc").to_vec(),
+                    hmac_sha512(b"Jefe", jefe).to_vec(),
+                    vec![0; 64],
+                ),
+            };
+            match sha {
+                Sha::Sha1 => pbkdf2_hmac_sha1(b"password", b"salt", 2, &mut expected),
+                Sha::Sha256 => pbkdf2_hmac_sha256(b"password", b"salt", 2, &mut expected),
+                Sha::Sha512 => pbkdf2_hmac_sha512(b"password", b"salt", 2, &mut expected),
+            }
+            assert_eq!(sha.digest(b"abc"), digest, "{}", sha.name());
+            assert_eq!(sha.hmac(b"Jefe", jefe), tag, "{}", sha.name());
+            assert_eq!(derived, expected, "{}", sha.name());
+        }
+        assert_eq!(Sha::named("SHA-384"), None);
+        assert_eq!(Sha::named("sha-256"), None, "exactly as written");
     }
 }

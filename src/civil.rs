@@ -119,6 +119,16 @@ impl CivilTime {
             self.year, self.month, self.day, self.hour, self.minute, self.second
         )
     }
+
+    /// ISO 8601's basic format in UTC to the whole second, no separators:
+    /// `20260910T120000Z`, as AWS's `x-amz-date` writes a moment.
+    #[must_use]
+    pub fn basic(&self) -> String {
+        format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
 }
 
 /// Nanoseconds in a second.
@@ -401,6 +411,12 @@ mod tests {
             assert_eq!(moment.unix(), seconds, "{moment:?}");
             assert_eq!(CivilTime::from_unix(seconds), moment, "{seconds}");
         }
+        // AWS's own worked examples date their requests so.
+        assert_eq!(
+            CivilTime::from_unix(1_369_353_600).basic(),
+            "20130524T000000Z"
+        );
+        assert_eq!(at(2000, 2, 29, 1, 1, 1).basic(), "20000229T010101Z");
     }
 
     #[test]
